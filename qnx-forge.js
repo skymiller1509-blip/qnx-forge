@@ -1,0 +1,786 @@
+#!/usr/bin/env node
+'use strict';
+
+/**
+ * QNX Forge — scaffold and validate QNX 8.0 projects for the QEMU x86_64 target.
+ *
+ * A host tool. It needs only Node.js: no dependencies, no install step.
+ * It does NOT compile for QNX and does NOT run QEMU images — that needs the
+ * QNX SDP 8.0 toolchain, which is not installed here. Every command says
+ * so plainly when it matters.
+ *
+ * Commands:
+ *   node qnx-forge.js new <name> --template <hello|resource-manager|driver>
+ *   node qnx-forge.js check <dir>
+ *   node qnx-forge.js doctor
+ *   node qnx-forge.js --help | --version
+ *
+ * Runs on Linux, macOS and Windows (plain Command Prompt). No colours, no
+ * shell tricks, exit code 0 on success and 1 on failure.
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+
+const execFileAsync = promisify(execFile);
+
+const VERSION = '0.1.0';
+const TEMPLATES = ['hello', 'resource-manager', 'driver'];
+const MIN_NODE_MAJOR = 18;
+
+// Files QNX itself ships; a buildfile may name them without them existing
+// on the host project directory, so `check` does not demand them on disk.
+const QNX_SYSTEM_FILES = new Set([
+  'libc.so', 'libc.so.1', 'libc.so.2', 'libc.so.3', 'libc.so.4',
+  'libm.so', 'libsocket.so', 'ksh', 'sh', 'ls', 'cat', 'pidin', 'ping',
+  'ftp', 'devc-ser8250', 'slogger2', 'io-pkt-v6-hc', 'devb-ahci', 'fs-qnx6.so'
+]);
+
+function out(line) {
+  process.stdout.write(line + '\n');
+}
+
+function fail(message) {
+  process.stderr.write('Error: ' + message + '\n');
+}
+
+function usage() {
+  out('QNX Forge ' + VERSION + ' — scaffold and validate QNX 8.0 projects');
+  out('');
+  out('Usage:');
+  out('  node qnx-forge.js new <name> --template <hello|resource-manager|driver>');
+  out('  node qnx-forge.js check <dir>');
+  out('  node qnx-forge.js doctor');
+  out('  node qnx-forge.js --help');
+  out('  node qnx-forge.js --version');
+  out('');
+  out('new    creates a QNX 8.0 project for the QEMU x86_64 target in ./<name>');
+  out('check  validates a project directory (buildfile, files, common mistakes)');
+  out('doctor checks host prerequisites (Node, disk, git, QEMU, qcc)');
+  out('');
+  out('QNX Forge does not compile code or run QEMU images. That needs the');
+  out('QNX SDP 8.0 toolchain: install it, source qnxsdp-env.sh, then use');
+  out('the Makefile inside a generated project.');
+}
+
+function parseArgs(argv) {
+  const command = argv[0] || '';
+  const rest = argv.slice(1);
+  return { command, rest };
+}
+
+function parseNewArgs(rest) {
+  let name = '';
+  let template = 'hello';
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '--template') {
+      template = rest[i + 1] || '';
+      i++;
+    } else if (arg.startsWith('--template=')) {
+      template = arg.slice('--template='.length);
+    } else if (!arg.startsWith('-') && !name) {
+      name = arg;
+    } else {
+      return { error: 'Unknown argument: ' + arg };
+    }
+  }
+  return { name, template };
+}
+
+function validProjectName(name) {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name);
+}
+
+function mitLicense() {
+  return 'MIT License\n' +
+    '\n' +
+    'Copyright (c) 2026 [Your name]\n' +
+    '\n' +
+    'Permission is hereby granted, free of charge, to any person obtaining a copy\n' +
+    'of this software and associated documentation files (the "Software"), to deal\n' +
+    'in the Software without restriction, including without limitation the rights\n' +
+    'to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n' +
+    'copies of the Software, and to permit persons to whom the Software is\n' +
+    'furnished to do so, subject to the following conditions:\n' +
+    '\n' +
+    'The above copyright notice and this permission notice shall be included in all\n' +
+    'copies or substantial portions of the Software.\n' +
+    '\n' +
+    'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n' +
+    'IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n' +
+    'FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n' +
+    'AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n' +
+    'LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n' +
+    'OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n' +
+    'SOFTWARE.\n';
+}
+
+function buildfileContent(name, template) {
+  const binary = name;
+  const runLine = template === 'hello'
+    ? '    /proc/boot/' + binary + '\n'
+    : '    /proc/boot/' + binary + ' &\n';
+  const startMsg = template === 'hello'
+    ? 'QNX Forge: starting ' + binary
+    : 'QNX Forge: starting ' + binary + ' (runs in the background)';
+  return '# image.build — QNX 8.0 bootable image for the QEMU x86_64 target.\n' +
+    '# Generated by QNX Forge (qnx-forge.js new ' + name + ' --template ' + template + ').\n' +
+    '#\n' +
+    '# Build the image (needs QNX SDP 8.0, environment sourced):\n' +
+    '#     mkifs image.build image.ifs\n' +
+    '# Run it in QEMU:\n' +
+    '#     qemu-system-x86_64 -cpu max -smp 1 -display none -kernel image.ifs -serial stdio\n' +
+    '#\n' +
+    '# Format: mkifs buildfile. See the QNX 8.0 "Making an OS Image" chapter\n' +
+    '# and the mkifs utility reference. [image=...] is the maximum image size\n' +
+    '# in bytes (hex). [virtual=x86_64,multiboot] selects the x86_64 multiboot\n' +
+    '# boot path used by QEMU. startup-x86 is the startup program for x86\n' +
+    '# boards; procnto-smp-instr is the SMP instrumented kernel and must be\n' +
+    '# the last bootstrap entry.\n' +
+    '\n' +
+    '[image=0x400000]\n' +
+    '[virtual=x86_64,multiboot] boot = {\n' +
+    '    startup-x86 -D 8250\n' +
+    '    PATH=/proc/boot\n' +
+    '    LD_LIBRARY_PATH=/proc/boot\n' +
+    '    procnto-smp-instr\n' +
+    '}\n' +
+    '[+script] .script = {\n' +
+    '    procmgr_symlink /proc/boot/ldqnx-64.so.2 /usr/lib/ldqnx-64.so.2\n' +
+    '    display_msg "' + startMsg + '"\n' +
+    runLine +
+    '}\n' +
+    '[type=link] /dev/console=/dev/ser1\n' +
+    'libc.so\n' +
+    '[data=copy]\n' +
+    binary + '=x86_64/' + binary + '\n';
+}
+
+function makefileContent(name) {
+  return '# Makefile — build the ' + name + ' service for the QNX 8.0 x86_64 target.\n' +
+    '#\n' +
+    '# Host setup (once, after installing QNX SDP 8.0):\n' +
+    '#     source ~/qnx800/qnxsdp-env.sh        # Linux\n' +
+    '#     qnxsdp-env.bat                       # Windows, from the SDP install\n' +
+    '#\n' +
+    '# Targets:\n' +
+    '#     make            build the service binary (x86_64/' + name + ')\n' +
+    '#     make image      build the bootable image (image.ifs) with mkifs\n' +
+    '#     make run        boot the image in QEMU (needs qemu-system-x86_64)\n' +
+    '#     make clean      remove build outputs\n' +
+    '\n' +
+    'TARGET  = ' + name + '\n' +
+    'SRCDIR  = src\n' +
+    'OUTDIR  = x86_64\n' +
+    'SRC     = $(SRCDIR)/main.c\n' +
+    'BIN     = $(OUTDIR)/$(TARGET)\n' +
+    'IMAGE   = image.ifs\n' +
+    '\n' +
+    'QCC     = qcc -Vgcc_ntox86_64\n' +
+    'CFLAGS  = -Wall -Wextra -O2 -D_QNX_SOURCE\n' +
+    '\n' +
+    '# Fail early with a plain message when the SDP is not on PATH.\n' +
+    'QCC_BIN := $(shell command -v qcc 2>/dev/null)\n' +
+    'ifeq ($(QCC_BIN),)\n' +
+    '$(error QNX SDP 8.0 not found: source ~/qnx800/qnxsdp-env.sh first, then run make again)\n' +
+    'endif\n' +
+    '\n' +
+    'all: $(BIN)\n' +
+    '\n' +
+    '$(BIN): $(SRC)\n' +
+    '\t@mkdir -p $(OUTDIR)\n' +
+    '\t$(QCC) $(CFLAGS) -o $@ $(SRC)\n' +
+    '\n' +
+    'image: $(BIN)\n' +
+    '\tmkifs image.build $(IMAGE)\n' +
+    '\n' +
+    'run: image\n' +
+    '\tqemu-system-x86_64 -cpu max -smp 1 -display none -kernel $(IMAGE) -serial stdio\n' +
+    '\n' +
+    'clean:\n' +
+    '\trm -rf $(OUTDIR) $(IMAGE)\n' +
+    '\n' +
+    '.PHONY: all image run clean\n';
+}
+
+function projectReadme(name, template) {
+  const templateLine = template === 'hello'
+    ? 'A minimal QNX service: it prints a message and exits.'
+    : template === 'resource-manager'
+      ? 'A minimal QNX resource manager skeleton: it registers /dev/qnxforge, answers reads with a fixed message and discards writes.'
+      : 'A minimal QNX driver skeleton (x86_64): it requests I/O privilege and reads the COM1 UART line status register.';
+  return '# ' + name + '\n' +
+    '\n' +
+    'A QNX 8.0 project for the QEMU x86_64 target, generated by QNX Forge.\n' +
+    '\n' +
+    templateLine + '\n' +
+    '\n' +
+    '## Files\n' +
+    '\n' +
+    '- `image.build` — the mkifs buildfile for a bootable QEMU x86_64 image.\n' +
+    '- `src/main.c` — the service source.\n' +
+    '- `Makefile` — builds with `qcc -Vgcc_ntox86_64`, builds the image with\n' +
+    '  `mkifs`, runs it with `qemu-system-x86_64`.\n' +
+    '- `LICENSE` — MIT. Replace `[Your name]` with your name.\n' +
+    '\n' +
+    '## Build and run (needs QNX SDP 8.0)\n' +
+    '\n' +
+    '```\n' +
+    'source ~/qnx800/qnxsdp-env.sh   # Linux; on Windows run qnxsdp-env.bat\n' +
+    'make                            # builds x86_64/' + name + '\n' +
+    'make image                      # builds image.ifs with mkifs\n' +
+    'make run                        # boots the image in QEMU\n' +
+    '```\n' +
+    '\n' +
+    'On the QEMU serial console you should see the startup messages, then\n' +
+    'the service output. Press Ctrl-A then X to leave QEMU.\n' +
+    '\n' +
+    '## Honest limits\n' +
+    '\n' +
+    '- This project has not been compiled here: the QNX SDP 8.0 toolchain\n' +
+    '  was not available when it was generated, so the code is uncompiled\n' +
+    '  and the image is unbuilt. Compile it with the SDP before claiming\n' +
+    '  it runs.\n' +
+    '- The buildfile follows the documented mkifs format for x86_64\n' +
+    '  multiboot images (`[virtual=x86_64,multiboot]`, `startup-x86`,\n' +
+    '  `procnto-smp-instr`), but it has not been booted.\n' +
+    '\n' +
+    '## Licence\n' +
+    '\n' +
+    'MIT. See LICENSE.\n';
+}
+
+function helloSource() {
+  return '/*\n' +
+    ' * hello — a minimal QNX 8.0 service.\n' +
+    ' *\n' +
+    ' * Prints a message and exits. Built for the QEMU x86_64 target with:\n' +
+    ' *     qcc -Vgcc_ntox86_64 -o hello src/main.c\n' +
+    ' *\n' +
+    ' * Generated by QNX Forge. Not compiled here: compiling needs the\n' +
+    ' * QNX SDP 8.0 toolchain.\n' +
+    ' */\n' +
+    '#include <stdio.h>\n' +
+    '\n' +
+    'int main(void)\n' +
+    '{\n' +
+    '    printf("Hello from QNX 8.0 on x86_64!\\n");\n' +
+    '    printf("QNX Forge scaffold: hello template.\\n");\n' +
+    '    return 0;\n' +
+    '}\n';
+}
+
+function resourceManagerSource() {
+  return '/*\n' +
+    ' * resource-manager — a minimal QNX 8.0 resource manager skeleton.\n' +
+    ' *\n' +
+    ' * Registers /dev/qnxforge. Reading it returns a fixed message;\n' +
+    ' * writing to it is accepted and discarded. Built for the QEMU\n' +
+    ' * x86_64 target with:\n' +
+    ' *     qcc -Vgcc_ntox86_64 -o <name> src/main.c\n' +
+    ' *\n' +
+    ' * Generated by QNX Forge. Not compiled here: compiling needs the\n' +
+    ' * QNX SDP 8.0 toolchain.\n' +
+    ' */\n' +
+    '#include <stdio.h>\n' +
+    '#include <stdlib.h>\n' +
+    '#include <string.h>\n' +
+    '#include <errno.h>\n' +
+    '#include <sys/dispatch.h>\n' +
+    '#include <sys/resmgr.h>\n' +
+    '#include <sys/iofunc.h>\n' +
+    '\n' +
+    '#define DEVICE_PATH "/dev/qnxforge"\n' +
+    '#define REPLY_TEXT "Hello from the QNX Forge resource manager.\\n"\n' +
+    '\n' +
+    'static int io_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)\n' +
+    '{\n' +
+    '    size_t remaining;\n' +
+    '    int nbytes;\n' +
+    '    int status;\n' +
+    '\n' +
+    '    if ((status = iofunc_read_verify(ctp, msg, ocb, NULL)) != EOK) {\n' +
+    '        return status;\n' +
+    '    }\n' +
+    '    if (ocb->offset >= (off_t)strlen(REPLY_TEXT)) {\n' +
+    '        return _RESMGR_NPARTS(0); /* end of file */\n' +
+    '    }\n' +
+    '    remaining = strlen(REPLY_TEXT) - (size_t)ocb->offset;\n' +
+    '    nbytes = remaining > (size_t)msg->i.nbytes ? msg->i.nbytes : (int)remaining;\n' +
+    '    resmgr_msgwrite(ctp, REPLY_TEXT + ocb->offset, nbytes, 0);\n' +
+    '    ocb->offset += nbytes;\n' +
+    '    return _RESMGR_NPARTS(1);\n' +
+    '}\n' +
+    '\n' +
+    'static int io_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb)\n' +
+    '{\n' +
+    '    int status;\n' +
+    '\n' +
+    '    if ((status = iofunc_write_verify(ctp, msg, ocb, NULL)) != EOK) {\n' +
+    '        return status;\n' +
+    '    }\n' +
+    '    /* Accept and discard whatever was written. */\n' +
+    '    _IO_SET_WRITE_NBYTES(ctp, msg->i.nbytes);\n' +
+    '    return _RESMGR_NPARTS(0);\n' +
+    '}\n' +
+    '\n' +
+    'int main(int argc, char *argv[])\n' +
+    '{\n' +
+    '    dispatch_t *dpp;\n' +
+    '    resmgr_attr_t resmgr_attr;\n' +
+    '    resmgr_connect_funcs_t connect_funcs;\n' +
+    '    resmgr_io_funcs_t io_funcs;\n' +
+    '    iofunc_attr_t attr;\n' +
+    '    dispatch_context_t *ctp;\n' +
+    '    int id;\n' +
+    '\n' +
+    '    (void)argc;\n' +
+    '    (void)argv;\n' +
+    '\n' +
+    '    if ((dpp = dispatch_create()) == NULL) {\n' +
+    '        fprintf(stderr, "dispatch_create failed: %s\\n", strerror(errno));\n' +
+    '        return EXIT_FAILURE;\n' +
+    '    }\n' +
+    '\n' +
+    '    memset(&resmgr_attr, 0, sizeof(resmgr_attr));\n' +
+    '    resmgr_attr.nparts_max = 1;\n' +
+    '    resmgr_attr.msg_max_size = 2048;\n' +
+    '\n' +
+    '    iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs,\n' +
+    '                     _RESMGR_IO_NFUNCS, &io_funcs);\n' +
+    '    io_funcs.read = io_read;\n' +
+    '    io_funcs.write = io_write;\n' +
+    '\n' +
+    '    iofunc_attr_init(&attr, S_IFCHR | 0666, 0, 0);\n' +
+    '\n' +
+    '    id = resmgr_attach(dpp, &resmgr_attr, DEVICE_PATH, _FTYPE_ANY, 0,\n' +
+    '                       &connect_funcs, &io_funcs, &attr);\n' +
+    '    if (id == -1) {\n' +
+    '        fprintf(stderr, "resmgr_attach failed for %s: %s\\n",\n' +
+    '                DEVICE_PATH, strerror(errno));\n' +
+    '        return EXIT_FAILURE;\n' +
+    '    }\n' +
+    '\n' +
+    '    printf("QNX Forge resource manager running at %s\\n", DEVICE_PATH);\n' +
+    '\n' +
+    '    ctp = dispatch_context_alloc(dpp);\n' +
+    '    for (;;) {\n' +
+    '        if ((ctp = dispatch_block(ctp)) == NULL) {\n' +
+    '            fprintf(stderr, "dispatch_block failed: %s\\n", strerror(errno));\n' +
+    '            return EXIT_FAILURE;\n' +
+    '        }\n' +
+    '        dispatch_handler(ctp);\n' +
+    '    }\n' +
+    '}\n';
+}
+
+function driverSource() {
+  return '/*\n' +
+    ' * driver — a minimal QNX 8.0 driver skeleton (x86_64).\n' +
+    ' *\n' +
+    ' * Requests I/O privilege, then reads the COM1 UART line status\n' +
+    ' * register and prints it. A real driver would stay resident and\n' +
+    ' * register a device (see the resource-manager template); this\n' +
+    ' * skeleton proves the I/O path works. Built for the QEMU x86_64\n' +
+    ' * target with:\n' +
+    ' *     qcc -Vgcc_ntox86_64 -o <name> src/main.c\n' +
+    ' *\n' +
+    ' * Generated by QNX Forge. Not compiled here: compiling needs the\n' +
+    ' * QNX SDP 8.0 toolchain.\n' +
+    ' */\n' +
+    '#include <stdio.h>\n' +
+    '#include <stdlib.h>\n' +
+    '#include <stdint.h>\n' +
+    '#include <sys/neutrino.h>\n' +
+    '#include <hw/inout.h>\n' +
+    '\n' +
+    '#define COM1_BASE 0x3F8\n' +
+    '#define UART_LSR  5   /* line status register offset */\n' +
+    '\n' +
+    'int main(void)\n' +
+    '{\n' +
+    '    uint8_t lsr;\n' +
+    '\n' +
+    '    if (ThreadCtl(_NTO_TCTL_IO, 0) == -1) {\n' +
+    '        perror("ThreadCtl(_NTO_TCTL_IO)");\n' +
+    '        return EXIT_FAILURE;\n' +
+    '    }\n' +
+    '\n' +
+    '    lsr = in8(COM1_BASE + UART_LSR);\n' +
+    '    printf("QNX Forge driver: COM1 line status register = 0x%02x\\n", lsr);\n' +
+    '    printf("  bit 0 (data ready)        = %d\\n", (lsr & 0x01) != 0);\n' +
+    '    printf("  bit 5 (transmitter empty) = %d\\n", (lsr & 0x20) != 0);\n' +
+    '    return 0;\n' +
+    '}\n';
+}
+
+function templateSource(template) {
+  if (template === 'resource-manager') return resourceManagerSource();
+  if (template === 'driver') return driverSource();
+  return helloSource();
+}
+
+function writeFile(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, 'utf8');
+}
+
+function cmdNew(rest) {
+  const parsed = parseNewArgs(rest);
+  if (parsed.error) {
+    fail(parsed.error);
+    usage();
+    return 1;
+  }
+  const name = parsed.name;
+  const template = parsed.template;
+  if (!name) {
+    fail('new needs a project name: node qnx-forge.js new <name> --template <hello|resource-manager|driver>');
+    return 1;
+  }
+  if (!validProjectName(name)) {
+    fail('Invalid project name "' + name + '". Use letters, digits, - and _, starting with a letter or digit.');
+    return 1;
+  }
+  if (TEMPLATES.indexOf(template) === -1) {
+    fail('Unknown template "' + template + '". Use one of: ' + TEMPLATES.join(', '));
+    return 1;
+  }
+  const dir = path.resolve(name);
+  if (fs.existsSync(dir)) {
+    const entries = fs.readdirSync(dir);
+    if (entries.length > 0) {
+      fail('Directory ' + dir + ' already exists and is not empty. Pick another name or remove it first.');
+      return 1;
+    }
+  }
+  const files = [
+    { rel: 'image.build', content: buildfileContent(name, template) },
+    { rel: path.join('src', 'main.c'), content: templateSource(template) },
+    { rel: 'Makefile', content: makefileContent(name) },
+    { rel: 'README.md', content: projectReadme(name, template) },
+    { rel: 'LICENSE', content: mitLicense() }
+  ];
+  for (const file of files) {
+    writeFile(path.join(dir, file.rel), file.content);
+  }
+  out('Created QNX 8.0 project "' + name + '" (' + template + ' template) in ' + dir);
+  for (const file of files) {
+    out('  ' + file.rel);
+  }
+  out('');
+  out('Next steps (needs QNX SDP 8.0):');
+  out('  cd ' + name);
+  out('  source ~/qnx800/qnxsdp-env.sh   # Linux; on Windows run qnxsdp-env.bat');
+  out('  make image                      # builds image.ifs with mkifs');
+  out('  make run                        # boots the image in QEMU');
+  out('');
+  out('QNX Forge does not compile or run the project itself — that needs');
+  out('the SDP 8.0 toolchain. Run "node qnx-forge.js check ' + name + '" to');
+  out('validate the project files.');
+  return 0;
+}
+
+function stripBuildfileComment(line) {
+  const hash = line.indexOf('#');
+  if (hash === -1) return line;
+  if (hash === 0) return '';
+  if (line[hash - 1] === ' ' || line[hash - 1] === '\t') return line.slice(0, hash);
+  return line;
+}
+
+function findCFiles(dir) {
+  const found = [];
+  function walk(current, depth) {
+    if (depth > 3) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch (e) {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (entry.isFile() && entry.name.endsWith('.c')) {
+        found.push(path.relative(dir, full));
+      }
+    }
+  }
+  walk(dir, 0);
+  return found;
+}
+
+function cmdCheck(rest) {
+  const dirArg = rest[0];
+  if (!dirArg) {
+    fail('check needs a directory: node qnx-forge.js check <dir>');
+    return 1;
+  }
+  if (rest.length > 1) {
+    fail('Unknown argument: ' + rest[1]);
+    return 1;
+  }
+  const dir = path.resolve(dirArg);
+  let errors = 0;
+  let warnings = 0;
+  function pass(text) { out('[PASS] ' + text); }
+  function warn(text) { warnings++; out('[WARN] ' + text); }
+  function error(text) { errors++; out('[FAIL] ' + text); }
+
+  out('Checking ' + dir + ' ...');
+  if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
+    error('directory does not exist: ' + dir);
+    out('Check finished: ' + errors + ' error(s), ' + warnings + ' warning(s).');
+    return 1;
+  }
+
+  // Find the buildfile: image.build first, then any *.build file.
+  let buildfile = '';
+  let buildfileName = '';
+  const imageBuild = path.join(dir, 'image.build');
+  if (fs.existsSync(imageBuild)) {
+    buildfileName = 'image.build';
+    buildfile = fs.readFileSync(imageBuild, 'utf8');
+  } else {
+    const builds = fs.readdirSync(dir).filter((f) => f.endsWith('.build')).sort();
+    if (builds.length > 0) {
+      buildfileName = builds[0];
+      buildfile = fs.readFileSync(path.join(dir, buildfileName), 'utf8');
+    }
+  }
+  if (!buildfileName) {
+    error('no buildfile found (looked for image.build or *.build)');
+    out('Check finished: ' + errors + ' error(s), ' + warnings + ' warning(s).');
+    return 1;
+  }
+  pass('buildfile found: ' + buildfileName);
+
+  if (buildfile.trim().length === 0) {
+    error('buildfile is empty');
+    out('Check finished: ' + errors + ' error(s), ' + warnings + ' warning(s).');
+    return 1;
+  }
+  pass('buildfile is not empty');
+
+  const lines = buildfile.split('\n').map(stripBuildfileComment);
+  const text = lines.join('\n');
+
+  const virtualMatch = text.match(/\[virtual=([^\]]+)\]/);
+  if (!virtualMatch) {
+    error('no [virtual=...] section — the buildfile does not say which CPU it targets');
+  } else if (virtualMatch[1].indexOf('x86_64') === -1) {
+    warn('virtual architecture is "' + virtualMatch[1] + '", not x86_64 — this tool targets QEMU x86_64');
+  } else {
+    pass('virtual architecture: ' + virtualMatch[1]);
+  }
+
+  const startupMatch = text.match(/^\s*(startup-[A-Za-z0-9_-]+)/m);
+  if (!startupMatch) {
+    error('no startup program (startup-*) in buildfile — every bootable image needs one');
+  } else {
+    pass('startup program present: ' + startupMatch[1]);
+  }
+
+  if (text.indexOf('procnto') === -1) {
+    error('no procnto kernel line in buildfile');
+  } else {
+    const kernelMatch = text.match(/^\s*(procnto[A-Za-z0-9_-]*)/m);
+    pass('kernel present: ' + (kernelMatch ? kernelMatch[1] : 'procnto'));
+  }
+
+  if (text.indexOf('[+script]') === -1) {
+    error('no [+script] section — the image has no startup script');
+  } else {
+    pass('startup script section present');
+  }
+
+  let depth = 0;
+  let balanced = true;
+  for (const ch of text) {
+    if (ch === '{') depth++;
+    if (ch === '}') {
+      depth--;
+      if (depth < 0) { balanced = false; break; }
+    }
+  }
+  if (!balanced || depth !== 0) {
+    error('unbalanced braces { } in buildfile');
+  } else {
+    pass('braces balanced');
+  }
+
+  // Referenced host files: target=host entries with a relative host path.
+  let fileEntries = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('[')) continue;
+    const eq = trimmed.match(/^([A-Za-z0-9_.\-/]+)=(.+)$/);
+    if (eq) {
+      fileEntries++;
+      const host = eq[2].trim();
+      if (host.startsWith('/') || host.startsWith('$') || /^[A-Za-z]:/.test(host)) continue;
+      if (QNX_SYSTEM_FILES.has(host)) continue;
+      if (!fs.existsSync(path.join(dir, host))) {
+        error('referenced file is missing on disk: ' + host + ' (from "' + trimmed + '")');
+      } else {
+        pass('referenced file exists: ' + host);
+      }
+    }
+  }
+  if (fileEntries === 0) {
+    warn('buildfile lists no files to include in the image');
+  }
+
+  // Makefile.
+  const makefile = path.join(dir, 'Makefile');
+  if (!fs.existsSync(makefile)) {
+    warn('no Makefile — add one so the project builds with make');
+  } else {
+    const mk = fs.readFileSync(makefile, 'utf8');
+    if (mk.indexOf('qcc') === -1) {
+      warn('Makefile does not mention qcc — the QNX compiler');
+    } else {
+      pass('Makefile found (mentions qcc)');
+    }
+  }
+
+  // C source.
+  const cFiles = findCFiles(dir);
+  if (cFiles.length === 0) {
+    error('no C source file found (looked for *.c under ' + dir + ')');
+  } else {
+    pass('C source found: ' + cFiles.slice(0, 3).join(', ') + (cFiles.length > 3 ? ' (+' + (cFiles.length - 3) + ' more)' : ''));
+  }
+
+  // README and LICENCE.
+  if (!fs.existsSync(path.join(dir, 'README.md'))) {
+    warn('no README.md — add build and run steps before submitting');
+  } else {
+    pass('README.md found');
+  }
+  if (!fs.existsSync(path.join(dir, 'LICENSE'))) {
+    warn('no LICENSE file — a public repo needs an open-source licence');
+  } else {
+    pass('LICENSE file found');
+  }
+
+  out('Check finished: ' + errors + ' error(s), ' + warnings + ' warning(s).');
+  return errors === 0 ? 0 : 1;
+}
+
+async function runProbe(command, args) {
+  try {
+    const result = await execFileAsync(command, args, { timeout: 15000 });
+    return { ok: true, output: (result.stdout || '').trim() };
+  } catch (e) {
+    return { ok: false, output: '' };
+  }
+}
+
+async function cmdDoctor() {
+  let failures = 0;
+  let warnings = 0;
+  function pass(text) { out('[PASS] ' + text); }
+  function warn(text) { warnings++; out('[WARN] ' + text); }
+  function error(text) { failures++; out('[FAIL] ' + text); }
+
+  out('QNX Forge doctor — host prerequisites');
+  out('');
+
+  // Node.js version.
+  const major = parseInt(process.version.slice(1).split('.')[0], 10);
+  if (major >= MIN_NODE_MAJOR) {
+    pass('Node.js ' + process.version + ' (>= ' + MIN_NODE_MAJOR + ' required)');
+  } else {
+    error('Node.js ' + process.version + ' is too old — QNX Forge needs Node ' + MIN_NODE_MAJOR + ' or newer');
+  }
+
+  // Disk space.
+  try {
+    if (typeof fs.statfsSync !== 'function') {
+      warn('disk space check unavailable on this Node version');
+    } else {
+      const stats = fs.statfsSync(process.cwd());
+      const freeBytes = stats.bavail * stats.bsize;
+      const freeGB = freeBytes / (1024 * 1024 * 1024);
+      if (freeGB < 0.5) {
+        error('disk space: only ' + freeGB.toFixed(2) + ' GB free — QNX SDP 8.0 needs about 7 GB');
+      } else if (freeGB < 7) {
+        warn('disk space: ' + freeGB.toFixed(1) + ' GB free — less than the ~7 GB the QNX SDP 8.0 install needs');
+      } else {
+        pass('disk space: ' + freeGB.toFixed(1) + ' GB free in ' + process.cwd());
+      }
+    }
+  } catch (e) {
+    warn('disk space check failed: ' + e.message);
+  }
+
+  // git.
+  const git = await runProbe('git', ['--version']);
+  if (git.ok) {
+    pass(git.output.split('\n')[0]);
+  } else {
+    error('git not found on PATH — needed to publish the project repo');
+  }
+
+  // QEMU.
+  const qemu = await runProbe('qemu-system-x86_64', ['--version']);
+  if (qemu.ok) {
+    pass('QEMU: ' + qemu.output.split('\n')[0]);
+  } else {
+    warn('qemu-system-x86_64 not found — needed only to boot images (make run)');
+  }
+
+  // qcc (the QNX compiler — expected to be missing without the SDP).
+  const qcc = await runProbe('qcc', ['-V']);
+  if (qcc.ok) {
+    const first = qcc.output.split('\n').filter(Boolean)[0] || 'qcc found';
+    pass('qcc: ' + first);
+  } else {
+    warn('qcc not found — expected without QNX SDP 8.0; install the SDP and source qnxsdp-env.sh, then run doctor again');
+  }
+
+  out('');
+  out('Doctor finished: ' + failures + ' failure(s), ' + warnings + ' warning(s).');
+  return failures === 0 ? 0 : 1;
+}
+
+async function main(argv) {
+  const { command, rest } = parseArgs(argv);
+  if (command === '--help' || command === '-h' || command === 'help') {
+    usage();
+    return 0;
+  }
+  if (command === '--version' || command === '-v') {
+    out('qnx-forge ' + VERSION);
+    return 0;
+  }
+  if (command === 'new') return cmdNew(rest);
+  if (command === 'check') return cmdCheck(rest);
+  if (command === 'doctor') return cmdDoctor();
+  if (command === '') {
+    usage();
+    return 0;
+  }
+  fail('Unknown command: ' + command);
+  usage();
+  return 1;
+}
+
+if (require.main === module) {
+  main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  }).catch((err) => {
+    fail(err && err.message ? err.message : String(err));
+    process.exitCode = 1;
+  });
+}
+
+module.exports = { VERSION, TEMPLATES };
